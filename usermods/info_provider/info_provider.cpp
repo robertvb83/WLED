@@ -259,12 +259,48 @@ static void calendarUtcToLocal(int utcYear, int utcMonth, int utcDay, int utcHou
     localMinuteOfDay = hour(localEpoch) * 60 + minute(localEpoch);
 }
 
+// Quick TCP-level reachability probe with a much shorter timeout than the real request, so a dead/
+// unreachable host fails fast instead of waiting out the full HTTP timeout. Only checks whether the
+// host:port accepts a connection - does not perform a TLS handshake or send any HTTP data.
+static bool quickReachabilityCheck(const String &url, uint32_t timeoutMs = 400)
+{
+    int schemeEnd = url.indexOf(F("://"));
+    if (schemeEnd < 0)
+        return true; // malformed URL - let the real request handle/report the error
+    bool isHttps = url.startsWith(F("https://"));
+    int hostStart = schemeEnd + 3;
+    int pathStart = url.indexOf('/', hostStart);
+    String hostPort = (pathStart < 0) ? url.substring(hostStart) : url.substring(hostStart, pathStart);
+    int portSep = hostPort.indexOf(':');
+    String host = (portSep < 0) ? hostPort : hostPort.substring(0, portSep);
+    uint16_t port = (portSep < 0) ? (isHttps ? 443 : 80) : (uint16_t)hostPort.substring(portSep + 1).toInt();
+    if (host.length() == 0)
+        return true; // malformed URL - let the real request handle/report the error
+
+    WiFiClient probe;
+    probe.setTimeout(timeoutMs);
+    bool reachable = probe.connect(host.c_str(), port);
+    probe.stop();
+    return reachable;
+}
+
 bool InfoProvider::updateCalendar()
 {
+    if (!WLED_CONNECTED)
+    {
+        calendarDebug = F("Calendar HTTP begin failed");
+        return false;
+    }
+    if (!quickReachabilityCheck(calendarUrl))
+    {
+        calendarDebug = F("Calendar host unreachable");
+        return false;
+    }
+
     WiFiClient client;
     client.setTimeout(3000); // bound the TCP connect phase too, not just HTTPClient's post-connect timeout
     HTTPClient http;
-    if (!WLED_CONNECTED || !http.begin(client, calendarUrl))
+    if (!http.begin(client, calendarUrl))
     {
         calendarDebug = F("Calendar HTTP begin failed");
         return false;
@@ -477,6 +513,12 @@ bool InfoProvider::updateLocation()
     url += F("&limit=1&appid=");
     url += openWeatherApiKey;
 
+    if (!quickReachabilityCheck(url))
+    {
+        weatherDebug = F("Geocoding host unreachable");
+        return false;
+    }
+
     WiFiClient client;
     client.setTimeout(3000); // bound the TCP connect phase too, not just HTTPClient's post-connect timeout
     HTTPClient http;
@@ -535,6 +577,12 @@ bool InfoProvider::updateWeather()
     String baseUrl = F("http://api.openweathermap.org/data/2.5/");
     String currentUrl = baseUrl + F("weather?q=") + locationQuery + F("&units=metric&appid=") + openWeatherApiKey;
     String forecastUrl = baseUrl + F("forecast?q=") + locationQuery + F("&units=metric&appid=") + openWeatherApiKey;
+
+    if (!quickReachabilityCheck(currentUrl)) // both URLs share the same host, one probe covers both
+    {
+        weatherDebug = F("Weather host unreachable");
+        return false;
+    }
 
     String currentResponse;
     String forecastResponse;
