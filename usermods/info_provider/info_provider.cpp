@@ -262,13 +262,14 @@ static void calendarUtcToLocal(int utcYear, int utcMonth, int utcDay, int utcHou
 bool InfoProvider::updateCalendar()
 {
     WiFiClient client;
+    client.setTimeout(3000); // bound the TCP connect phase too, not just HTTPClient's post-connect timeout
     HTTPClient http;
     if (!WLED_CONNECTED || !http.begin(client, calendarUrl))
     {
         calendarDebug = F("Calendar HTTP begin failed");
         return false;
     }
-    http.setTimeout(8000);
+    http.setTimeout(3000); // was 8000; an unreachable host should not stall the main loop this long
     const int status = http.GET();
     if (status != HTTP_CODE_OK)
     {
@@ -477,13 +478,14 @@ bool InfoProvider::updateLocation()
     url += openWeatherApiKey;
 
     WiFiClient client;
+    client.setTimeout(3000); // bound the TCP connect phase too, not just HTTPClient's post-connect timeout
     HTTPClient http;
     if (!http.begin(client, url))
     {
         weatherDebug = F("Geocoding HTTP begin failed");
         return false;
     }
-    http.setTimeout(5000);
+    http.setTimeout(3000); // was 5000; an unreachable host should not stall the main loop this long
     const int status = http.GET();
     bool success = false;
     String response;
@@ -525,6 +527,7 @@ bool InfoProvider::updateWeather()
         return false;
 
     WiFiClient client;
+    client.setTimeout(3000); // bound the TCP connect phase too, not just HTTPClient's post-connect timeout
     HTTPClient http;
     String locationQuery = location;
     locationQuery += ',';
@@ -539,7 +542,7 @@ bool InfoProvider::updateWeather()
     int forecastStatus = -1;
     if (http.begin(client, currentUrl))
     {
-        http.setTimeout(5000);
+        http.setTimeout(3000); // was 5000; an unreachable host should not stall the main loop this long
         currentStatus = http.GET();
         if (currentStatus == HTTP_CODE_OK)
             currentResponse = http.getString();
@@ -547,7 +550,7 @@ bool InfoProvider::updateWeather()
     }
     if (http.begin(client, forecastUrl))
     {
-        http.setTimeout(5000);
+        http.setTimeout(3000); // was 5000; an unreachable host should not stall the main loop this long
         forecastStatus = http.GET();
         if (forecastStatus == HTTP_CODE_OK)
             forecastResponse = http.getString();
