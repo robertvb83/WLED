@@ -333,6 +333,7 @@ bool InfoProvider::updateCalendar()
     bool inEvent = false;
     while (stream && (http.connected() || stream->available()))
     {
+        yield(); // keep WiFi/TCP stack and the watchdog fed - this loop can run for thousands of lines
         String line = stream->readStringUntil('\n');
         responseBytes += line.length() + 1;
         line.trim();
