@@ -167,20 +167,29 @@ static void calendarDateAfter(int yearValue, int monthValue, int dayValue, int o
     }
 }
 
-static bool calendarWeekdayMatches(const String &byDay, int weekdayValue, int dayOfMonth)
+// Matches a BYDAY entry such as "2MO" (second Monday) or "-1SU" (last Sunday). Negative ordinals
+// count occurrences from the end of the month, so they need the month's actual length (yearValue
+// is needed for the February leap-year check) - previously only positive ordinals were supported,
+// since ((dayOfMonth - 1) / 7 + 1) can never equal a negative ordinal.
+static bool calendarWeekdayMatches(const String &byDay, int weekdayValue, int yearValue, int monthValue, int dayOfMonth)
 {
     if (byDay.length() == 0)
         return true;
     static const char *names[] = {"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
+    static const uint8_t daysInMonthTable[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool isLeapYear = (yearValue % 4 == 0 && (yearValue % 100 != 0 || yearValue % 400 == 0));
+    const int daysInMonth = (monthValue == 2 && isLeapYear) ? 29 : daysInMonthTable[monthValue - 1];
     for (uint8_t index = 0; index < 7; index++)
     {
-        if (byDay.indexOf(names[index]) < 0)
+        if (byDay.indexOf(names[index]) < 0 || weekdayValue != index + 1)
             continue;
-        int ordinal = 0;
-        int position = byDay.indexOf(names[index]);
-        if (position > 0)
-            ordinal = byDay.substring(0, position).toInt();
-        if (weekdayValue == index + 1 && (ordinal == 0 || ((dayOfMonth - 1) / 7 + 1) == ordinal))
+        const int position = byDay.indexOf(names[index]);
+        if (position == 0)
+            return true; // no ordinal prefix - matches every occurrence of this weekday
+        const int ordinal = byDay.substring(0, position).toInt();
+        if (ordinal > 0 && (dayOfMonth - 1) / 7 + 1 == ordinal)
+            return true;
+        if (ordinal < 0 && -((daysInMonth - dayOfMonth) / 7 + 1) == ordinal)
             return true;
     }
     return false;
@@ -203,7 +212,7 @@ static bool calendarOccurrenceMatches(const String &rule, int baseYear, int base
     if (frequency == "DAILY")
         return dayDifference % interval == 0;
     if (frequency == "WEEKLY")
-        return dayDifference % (7 * interval) == 0 && calendarWeekdayMatches(byDay, weekdayValue, dayValue);
+        return dayDifference % (7 * interval) == 0 && calendarWeekdayMatches(byDay, weekdayValue, yearValue, monthValue, dayValue);
     if (frequency == "MONTHLY")
     {
         const int monthDifference = (yearValue - baseYear) * 12 + monthValue - baseMonth;
@@ -212,7 +221,7 @@ static bool calendarOccurrenceMatches(const String &rule, int baseYear, int base
         if (byMonthDay.length() > 0)
             return byMonthDay.toInt() == dayValue;
         if (byDay.length() > 0)
-            return calendarWeekdayMatches(byDay, weekdayValue, dayValue);
+            return calendarWeekdayMatches(byDay, weekdayValue, yearValue, monthValue, dayValue);
         return dayValue == baseDay;
     }
     if (frequency == "YEARLY")
@@ -284,6 +293,78 @@ static bool quickReachabilityCheck(const String &url, uint32_t timeoutMs = 400)
     return reachable;
 }
 
+// Blocking single-byte read that honors the stream's configured setTimeout(), mirroring what
+// Stream::readStringUntil()/timedRead() do internally - stream->read() alone would return -1
+// immediately whenever no bytes are buffered yet, even though more are still coming.
+static int calendarTimedRead(WiFiClient *stream)
+{
+    const uint32_t deadline = millis() + stream->getTimeout();
+    while (stream->connected() && !stream->available())
+    {
+        if ((int32_t)(millis() - deadline) >= 0)
+            return -1;
+        yield();
+    }
+    return stream->available() ? stream->read() : -1;
+}
+
+// http.getStreamPtr() returns the raw, undecoded response body - unlike HTTPClient::getString()/
+// writeToStream(), it does NOT strip HTTP/1.1 "chunked" transfer-encoding framing (hex chunk-size
+// headers and the CRLF separating chunks). Google always serves generated .ics files chunked, so
+// reading the stream as plain text occasionally splits/corrupts a content line that straddles a
+// chunk boundary. This decodes just enough of RFC 7230 section 4.1 to recover the real byte stream.
+static int calendarNextByte(WiFiClient *stream, bool chunked, long &chunkRemaining)
+{
+    if (!stream || chunkRemaining < 0)
+        return -1;
+    if (!chunked)
+        return calendarTimedRead(stream);
+
+    while (chunkRemaining == 0)
+    {
+        if (!stream->connected() && !stream->available())
+        {
+            chunkRemaining = -1;
+            return -1;
+        }
+        String sizeLine = stream->readStringUntil('\n');
+        sizeLine.trim();
+        if (sizeLine.length() == 0)
+            continue; // the CRLF trailing the previous chunk's data
+        const int extensionStart = sizeLine.indexOf(';');
+        if (extensionStart >= 0)
+            sizeLine = sizeLine.substring(0, extensionStart);
+        chunkRemaining = strtol(sizeLine.c_str(), nullptr, 16);
+        if (chunkRemaining <= 0)
+        {
+            chunkRemaining = -1; // terminating 0-length chunk: body is complete
+            return -1;
+        }
+    }
+    const int c = calendarTimedRead(stream);
+    if (c < 0)
+    {
+        chunkRemaining = -1;
+        return -1;
+    }
+    chunkRemaining--;
+    return c;
+}
+
+// readStringUntil('\n') equivalent that transparently decodes chunked transfer-encoding via
+// calendarNextByte() above, so the line-based iCal parser below never sees chunk framing.
+static String calendarReadLine(WiFiClient *stream, bool chunked, long &chunkRemaining)
+{
+    String line;
+    for (int c = calendarNextByte(stream, chunked, chunkRemaining); c >= 0; c = calendarNextByte(stream, chunked, chunkRemaining))
+    {
+        if (c == '\n')
+            break;
+        line += (char)c;
+    }
+    return line;
+}
+
 bool InfoProvider::updateCalendar()
 {
     if (!WLED_CONNECTED)
@@ -305,6 +386,8 @@ bool InfoProvider::updateCalendar()
         calendarDebug = F("Calendar HTTP begin failed");
         return false;
     }
+    static const char *calendarHeaderKeys[] = {"Transfer-Encoding"};
+    http.collectHeaders(calendarHeaderKeys, 1); // needed to detect chunked encoding below
     http.setTimeout(3000); // was 8000; an unreachable host should not stall the main loop this long
     const int status = http.GET();
     if (status != HTTP_CODE_OK)
@@ -314,6 +397,11 @@ bool InfoProvider::updateCalendar()
         http.end();
         return false;
     }
+    // Google always serves generated .ics files with "Transfer-Encoding: chunked" and no
+    // Content-Length; getStreamPtr() below does not decode that framing, so calendarReadLine()
+    // must be told to strip it itself (see calendarNextByte() for details).
+    const bool chunked = http.header("Transfer-Encoding").equalsIgnoreCase(F("chunked"));
+    long chunkRemaining = 0;
 
     WiFiClient *stream = http.getStreamPtr();
     size_t responseBytes = 0;
@@ -331,10 +419,10 @@ bool InfoProvider::updateCalendar()
     const int todaySerial = calendarDaySerial(year(localTime), month(localTime), day(localTime));
 
     bool inEvent = false;
-    while (stream && (http.connected() || stream->available()))
+    while (stream && chunkRemaining >= 0 && (http.connected() || stream->available()))
     {
         yield(); // keep WiFi/TCP stack and the watchdog fed - this loop can run for thousands of lines
-        String line = stream->readStringUntil('\n');
+        String line = calendarReadLine(stream, chunked, chunkRemaining);
         responseBytes += line.length() + 1;
         line.trim();
 
