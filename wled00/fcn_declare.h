@@ -347,6 +347,13 @@ typedef enum UM_Data_Types {
   UMT_FLOAT_ARR,
   UMT_DOUBLE_ARR
 } um_types_t;
+
+struct scroll_info_data_t {
+  char text[8][WLED_MAX_SEGNAME_LEN + 1];
+  uint32_t color[8];
+  bool valid[8];
+};
+
 typedef struct UM_Exchange_Data {
   // should just use: size_t arr_size, void **arr_ptr, byte *ptr_type
   size_t       u_size;                 // size of u_data array

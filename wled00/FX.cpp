@@ -6622,6 +6622,12 @@ void mode_2Dscrollingtext(void) {
   // generate time/date if there are any # tokens or no segment name set
   char text[WLED_MAX_SEGNAME_LEN+1] = {'\0'};
   size_t result_pos = 0;
+  scroll_info_data_t *infoData = nullptr;
+  um_data_t *infoExchange = nullptr;
+  bool infoAlias = false;
+  uint32_t infoAliasColor = 0;
+  if (UsermodManager::getUMData(&infoExchange, USERMOD_ID_INFO_PROVIDER) && infoExchange->u_size > 0 && infoExchange->u_data)
+    infoData = static_cast<scroll_info_data_t *>(infoExchange->u_data[0]);
   char sec[5];
   int  AmPmHour = hour(localTime);
   bool isitAM = true;
@@ -6644,10 +6650,10 @@ void mode_2Dscrollingtext(void) {
     size_t i = 0;
     while (i < len) {
       if (SEGMENT.name[i] == '#') {
-        char token[7]; // copy up to 6 chars + null terminator
+        char token[8]; // copy up to 7 chars + null terminator
         bool zero = false; // a 0 suffix means display leading zeros
         size_t j = 0;
-        while (j < 6 && i + j < len) {
+        while (j < 7 && i + j < len) {
           token[j] = std::toupper(SEGMENT.name[i + j]);
           if(token[j] == '0')
             zero = true; // 0 suffix found. Note: there is an edge case where a '0' could be part of a trailing text and not the token, handling it is not worth the effort
@@ -6658,7 +6664,19 @@ void mode_2Dscrollingtext(void) {
 
         // Process token
         char temp[32];
-        if      (!strncmp_P(token,PSTR("#DATE"),5))  sprintf_P(temp, zero?PSTR("%02d.%02d.%04d"):PSTR("%d.%d.%d"),   day(localTime),   month(localTime),  year(localTime));
+        if (!strncmp_P(token,PSTR("#INFO"),5) && token[5] == '0' && token[6] >= '1' && token[6] <= '8' && infoData) {
+          const uint8_t infoIndex = token[6] - '1';
+          const size_t infoLen = strnlen(infoData->text[infoIndex], WLED_MAX_SEGNAME_LEN);
+          if (infoData->valid[infoIndex] && infoLen > 0 && result_pos + infoLen < WLED_MAX_SEGNAME_LEN) {
+            memcpy(text + result_pos, infoData->text[infoIndex], infoLen);
+            result_pos += infoLen;
+            infoAlias = true;
+            infoAliasColor = infoData->color[infoIndex];
+          }
+          temp[0] = '\0';
+          advance = 7;
+        }
+        else if      (!strncmp_P(token,PSTR("#DATE"),5))  sprintf_P(temp, zero?PSTR("%02d.%02d.%04d"):PSTR("%d.%d.%d"),   day(localTime),   month(localTime),  year(localTime));
         else if (!strncmp_P(token,PSTR("#DDMM"),5))  sprintf_P(temp, zero?PSTR("%02d.%02d")     :PSTR("%d.%d"),      day(localTime),   month(localTime));
         else if (!strncmp_P(token,PSTR("#MMDD"),5))  sprintf_P(temp, zero?PSTR("%02d/%02d")     :PSTR("%d/%d"),      month(localTime), day(localTime));
         else if (!strncmp_P(token,PSTR("#TIME"),5))  sprintf_P(temp, zero?PSTR("%02d:%02d%s")   :PSTR("%2d:%02d%s"), AmPmHour,         minute(localTime), sec);
@@ -6762,12 +6780,13 @@ void mode_2Dscrollingtext(void) {
 
   SEGMENT.fade_out(255 - (SEGMENT.custom1>>4));  // trail
   uint32_t col1 = SEGMENT.color_from_palette(SEGENV.aux1, false, PALETTE_SOLID_WRAP, 0);
+  if (infoAlias && infoAliasColor != 0) col1 = infoAliasColor;
   uint32_t col2 = BLACK;
 
   // if gradient is selected and palette is default (0) drawCharacter() uses gradient from SEGCOLOR(0) to SEGCOLOR(2)
   // otherwise col2 == BLACK means use currently selected palette for gradient
   // if gradient is not selected set both colors the same
-  if (SEGMENT.check1) { // use gradient
+  if (SEGMENT.check1 && !infoAlias) { // use gradient
     if (SEGMENT.palette == 0) { // use colors for gradient
       col1 = SEGCOLOR(0);
       col2 = SEGCOLOR(2);
