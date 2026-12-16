@@ -231,6 +231,7 @@ static_assert(WLED_MAX_BUSSES <= 32, "WLED_MAX_BUSSES exceeds hard limit");
 #define USERMOD_ID_BRIGHTNESS_FOLLOW_SUN 57     //Usermod "usermod_v2_brightness_follow_sun.h"
 #define USERMOD_ID_USER_FX               58     //Usermod "user_fx"
 #define USERMOD_ID_INFO_PROVIDER         59     // Usermod "info_provider"
+#define USERMOD_ID_PRESENCE_SWITCH       60     // Usermod "PresenceSwitch.cpp"
 
 //Wifi encryption type
 #ifdef WLED_ENABLE_WPA_ENTERPRISE
