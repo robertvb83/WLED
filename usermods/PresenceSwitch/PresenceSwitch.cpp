@@ -5,7 +5,10 @@
  *
  * Periodically pings a user-selected list of devices on the local network (identified by IPv4
  * address). If none of the watched devices have answered for a configurable amount of time, WLED
- * is switched off. As soon as any watched device answers again, WLED is switched back on.
+ * is switched off. As soon as any watched device answers again, WLED is switched back on — unless
+ * "off only" mode is enabled, in which case the strip is only ever switched off automatically and
+ * presence checks pause while it is off (they resume once the strip is turned on again by any
+ * other means). Separate check intervals apply while a device is present vs. while none are.
  *
  * Presence checks use the ESP-IDF "ping_sock" API and are therefore ESP32-only; on ESP8266
  * the usermod compiles but presence detection is always reported as "absent".
@@ -39,8 +42,11 @@ private:
 
     // config
     bool enabled = false;
-    uint16_t offDelayMin = 10;      // minutes with no watched device present before switching off (0 = never)
-    uint16_t checkIntervalSec = 30; // how often watched devices are (re-)pinged
+    uint16_t offDelayMin = 10;             // minutes with no watched device present before switching off (0 = never)
+    bool offOnly = false;                  // if true, never turn the strip back on automatically, and pause
+                                            // presence checks while off (resumes once it is turned on again)
+    uint16_t checkIntervalPresentSec = 30; // how often watched devices are (re-)pinged while presence is detected
+    uint16_t checkIntervalAbsentSec = 30;  // how often watched devices are (re-)pinged while no device is present
 
     // devices configured in extraIPs, represented as packed IPv4 keys
     std::vector<uint32_t> watchedIPs;
@@ -72,7 +78,9 @@ private:
     static const char _name[];
     static const char _enabled[];
     static const char _offDelay[];
-    static const char _interval[];
+    static const char _offOnly[];
+    static const char _intervalPresent[];
+    static const char _intervalAbsent[];
     static const char _extraIPs[];
 
     static void addIpsFromString(const String &list, std::vector<uint32_t> &out);
@@ -149,7 +157,9 @@ public:
         JsonObject top = root.createNestedObject(FPSTR(_name));
         top[FPSTR(_enabled)] = enabled;
         top[FPSTR(_offDelay)] = offDelayMin;
-        top[FPSTR(_interval)] = checkIntervalSec;
+        top[FPSTR(_offOnly)] = offOnly;
+        top[FPSTR(_intervalPresent)] = checkIntervalPresentSec;
+        top[FPSTR(_intervalAbsent)] = checkIntervalAbsentSec;
 
         for (uint32_t k : watchedIPs)
         {
@@ -169,7 +179,9 @@ public:
 
         configComplete &= getJsonValue(top[FPSTR(_enabled)], enabled, false);
         configComplete &= getJsonValue(top[FPSTR(_offDelay)], offDelayMin, 10);
-        configComplete &= getJsonValue(top[FPSTR(_interval)], checkIntervalSec, 30);
+        configComplete &= getJsonValue(top[FPSTR(_offOnly)], offOnly, false);
+        configComplete &= getJsonValue(top[FPSTR(_intervalPresent)], checkIntervalPresentSec, 30);
+        configComplete &= getJsonValue(top[FPSTR(_intervalAbsent)], checkIntervalAbsentSec, 30);
 
         configComplete &= getJsonValue(top[FPSTR(_extraIPs)], extraIPs, "");
         String enteredIPs = extraIPs;
@@ -233,7 +245,7 @@ public:
                   "if(!first)return;"
                   "const section=first.closest('.sec');"
                   "const heading=section.querySelector('h3');"
-                  "const fields=[['enabled','Enabled'],['offDelayMin','Absent delay (min)'],['checkIntervalSec','Check interval (sec)'],['extraIPs','Watch these IPs']];"
+                  "const fields=[['enabled','Enabled'],['offOnly','Switch off only (no auto-on)'],['offDelayMin','Absent delay (min)'],['checkIntervalPresentSec','Check interval while present (sec)'],['checkIntervalAbsentSec','Check interval while absent (sec)'],['extraIPs','Watch these IPs']];"
                   "const settings=fields.map(([key,label])=>({label,controls:Array.from(d.getElementsByName('PresenceSwitch:'+key))}));"
                   "const ipNames=[...new Set(Array.from(section.getElementsByTagName('input')).filter(e=>e.type==='hidden'&&e.name.indexOf('PresenceSwitch:ip_')===0).map(e=>e.name))];"
                   "const devices=ipNames.map(name=>{const controls=Array.from(d.getElementsByName(name));const checkbox=controls.find(e=>e.type==='checkbox');let status='';if(checkbox){for(let node=checkbox.nextSibling;node&&node.nodeName!=='BR';node=node.nextSibling){if(node.nodeType===3)status+=node.textContent}}return{label:name.substring(name.indexOf(':ip_')+4).replace(/_/g,'.'),controls,status:status.replace(/\\u00a0/g,' ').trim()}});"
@@ -251,7 +263,9 @@ public:
 const char PresenceSwitchUsermod::_name[] PROGMEM = "PresenceSwitch";
 const char PresenceSwitchUsermod::_enabled[] PROGMEM = "enabled";
 const char PresenceSwitchUsermod::_offDelay[] PROGMEM = "offDelayMin";
-const char PresenceSwitchUsermod::_interval[] PROGMEM = "checkIntervalSec";
+const char PresenceSwitchUsermod::_offOnly[] PROGMEM = "offOnly";
+const char PresenceSwitchUsermod::_intervalPresent[] PROGMEM = "checkIntervalPresentSec";
+const char PresenceSwitchUsermod::_intervalAbsent[] PROGMEM = "checkIntervalAbsentSec";
 const char PresenceSwitchUsermod::_extraIPs[] PROGMEM = "extraIPs";
 
 void PresenceSwitchUsermod::addIpsFromString(const String &list, std::vector<uint32_t> &out)
@@ -450,7 +464,18 @@ void PresenceSwitchUsermod::loop()
     if (!WLED_CONNECTED)
         return;
 
-    if (now - lastFullCheck >= (unsigned long)checkIntervalSec * 1000UL)
+    // in "off only" mode the strip is never turned back on by this usermod, so once we've
+    // switched it off there is nothing further presence checks could trigger; pause pinging
+    // until the strip is turned on again by any other means (manual, API, preset, schedule, ...)
+    if (offOnly && switchedOffByMod)
+    {
+        if (bri == 0)
+            return;
+        switchedOffByMod = false; // strip was turned back on externally; resume normal tracking
+    }
+
+    unsigned long checkIntervalMs = (unsigned long)(anyPresent ? checkIntervalPresentSec : checkIntervalAbsentSec) * 1000UL;
+    if (now - lastFullCheck >= checkIntervalMs)
     {
         lastFullCheck = now;
         beginPresenceRound();
