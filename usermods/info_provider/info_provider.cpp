@@ -332,6 +332,7 @@ static int calendarNextByte(WiFiClient *stream, bool chunked, long &chunkRemaini
     if (!chunked)
         return calendarTimedRead(stream);
 
+    uint8_t emptyLineRetries = 0;
     while (chunkRemaining == 0)
     {
         if (!stream->connected() && !stream->available())
@@ -342,7 +343,19 @@ static int calendarNextByte(WiFiClient *stream, bool chunked, long &chunkRemaini
         String sizeLine = stream->readStringUntil('\n');
         sizeLine.trim();
         if (sizeLine.length() == 0)
-            continue; // the CRLF trailing the previous chunk's data
+        {
+            // A bare CRLF trailing the previous chunk's data is expected and resolves on the
+            // very next line. But readStringUntil() also returns an empty string on a timeout,
+            // and if the connection merely stalls (connected() stuck true, no more data for a
+            // while) this would otherwise retry every 3s forever. Bail out after a few tries.
+            if (++emptyLineRetries > 5)
+            {
+                chunkRemaining = -1;
+                return -1;
+            }
+            continue;
+        }
+        emptyLineRetries = 0;
         const int extensionStart = sizeLine.indexOf(';');
         if (extensionStart >= 0)
             sizeLine = sizeLine.substring(0, extensionStart);
