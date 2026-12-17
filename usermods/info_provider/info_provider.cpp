@@ -57,17 +57,29 @@ void InfoProvider::loop()
                                         : (uint32_t)weatherUpdateMinutes * 60000U;
     if (millis() >= BootFetchGraceMs && weatherInitialFetchReady && (weatherFetchRequested || (openWeatherApiKey.length() > 0 && location.length() > 0 && (lastWeatherUpdate == 0 || millis() - lastWeatherUpdate >= weatherDelayMs))))
     {
-        bool weatherSuccess = false;
         weatherFetchRequested = false;
         if (latitude == 0.0f && longitude == 0.0f)
-            weatherSuccess = updateLocation();
-        if (latitude != 0.0f || longitude != 0.0f)
-            weatherSuccess = updateWeather();
-        if (weatherSuccess)
-            weatherRetryCount = 0;
-        else if (weatherRetryCount <= CalendarRetryDelayCount)
-            weatherRetryCount++;
-        lastWeatherUpdate = millis();
+        {
+            // resolve the location on this tick and fetch the actual weather on the next one so
+            // the two blocking HTTP round-trips can't stack up within a single loop() call
+            if (updateLocation())
+                weatherFetchRequested = true; // re-arm immediately instead of waiting for weatherDelayMs
+            else
+            {
+                if (weatherRetryCount <= CalendarRetryDelayCount)
+                    weatherRetryCount++;
+                lastWeatherUpdate = millis();
+            }
+        }
+        else
+        {
+            const bool weatherSuccess = updateWeather();
+            if (weatherSuccess)
+                weatherRetryCount = 0;
+            else if (weatherRetryCount <= CalendarRetryDelayCount)
+                weatherRetryCount++;
+            lastWeatherUpdate = millis();
+        }
     }
     if (!calendarFetchedOnce && toki.getTimeSource() != TOKI_TS_NONE)
         applyCalendarCache();
@@ -607,6 +619,7 @@ bool InfoProvider::updateLocation()
         weatherDebug = F("Geocoding host unreachable");
         return false;
     }
+    yield(); // let the WiFi stack and idle task run before the blocking HTTP request below
 
     WiFiClient client;
     client.setTimeout(3000); // bound the TCP connect phase too, not just HTTPClient's post-connect timeout
@@ -618,6 +631,7 @@ bool InfoProvider::updateLocation()
     }
     http.setTimeout(3000); // was 5000; an unreachable host should not stall the main loop this long
     const int status = http.GET();
+    yield(); // the GET above can block for up to setTimeout(); yield before the JSON parsing below
     bool success = false;
     String response;
     if (status == HTTP_CODE_OK)
@@ -672,6 +686,7 @@ bool InfoProvider::updateWeather()
         weatherDebug = F("Weather host unreachable");
         return false;
     }
+    yield(); // let the WiFi stack and idle task run before the two blocking HTTP requests below
 
     String currentResponse;
     String forecastResponse;
@@ -685,6 +700,7 @@ bool InfoProvider::updateWeather()
             currentResponse = http.getString();
         http.end();
     }
+    yield(); // give the stack a chance to breathe between the two sequential requests
     if (http.begin(client, forecastUrl))
     {
         http.setTimeout(3000); // was 5000; an unreachable host should not stall the main loop this long
