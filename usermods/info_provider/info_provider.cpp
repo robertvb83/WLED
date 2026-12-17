@@ -305,41 +305,77 @@ static bool quickReachabilityCheck(const String &url, uint32_t timeoutMs = 400)
     return reachable;
 }
 
-// Blocking single-byte read that honors the stream's configured setTimeout(), mirroring what
-// Stream::readStringUntil()/timedRead() do internally - stream->read() alone would return -1
-// immediately whenever no bytes are buffered yet, even though more are still coming.
-static int calendarTimedRead(WiFiClient *stream)
+// Reads the chunked/plain response body in large blocks instead of one socket byte at a time.
+// The previous implementation called stream->read() per byte, which on ESP32 means one lwIP
+// recv() round-trip per byte - for a calendar.ics file with thousands of lines this made parsing
+// take tens of seconds to minutes. Pulling a whole TCP segment at once and serving subsequent
+// byte requests from that local buffer cuts the number of socket reads by roughly bufferSize.
+class CalendarByteReader
 {
-    const uint32_t deadline = millis() + stream->getTimeout();
-    while (stream->connected() && !stream->available())
+public:
+    explicit CalendarByteReader(WiFiClient *streamIn) : stream(streamIn) {}
+
+    // true while there is already-buffered data, or the connection could still deliver more
+    bool hasMore() const
     {
-        if ((int32_t)(millis() - deadline) >= 0)
-            return -1;
-        yield();
+        return bufPos < bufLen || stream->connected() || stream->available();
     }
-    return stream->available() ? stream->read() : -1;
-}
+
+    int readByte()
+    {
+        if (bufPos >= bufLen && !fill())
+            return -1;
+        return bufPos < bufLen ? buffer[bufPos++] : -1;
+    }
+
+private:
+    bool fill()
+    {
+        const uint32_t deadline = millis() + stream->getTimeout();
+        while (stream->connected() && !stream->available())
+        {
+            if ((int32_t)(millis() - deadline) >= 0)
+                return false;
+            yield();
+        }
+        if (!stream->available())
+            return false;
+        bufLen = stream->read(buffer, sizeof(buffer));
+        bufPos = 0;
+        return bufLen > 0;
+    }
+
+    WiFiClient *stream;
+    uint8_t buffer[256];
+    size_t bufPos = 0;
+    size_t bufLen = 0;
+};
 
 // http.getStreamPtr() returns the raw, undecoded response body - unlike HTTPClient::getString()/
 // writeToStream(), it does NOT strip HTTP/1.1 "chunked" transfer-encoding framing (hex chunk-size
 // headers and the CRLF separating chunks). Google always serves generated .ics files chunked, so
 // reading the stream as plain text occasionally splits/corrupts a content line that straddles a
 // chunk boundary. This decodes just enough of RFC 7230 section 4.1 to recover the real byte stream.
-static int calendarNextByte(WiFiClient *stream, bool chunked, long &chunkRemaining)
+// Both the chunk-size headers and the chunk data are read through the same CalendarByteReader so
+// bytes already pulled into its buffer can't be skipped by reading the raw stream separately.
+static int calendarNextByte(CalendarByteReader &reader, bool chunked, long &chunkRemaining)
 {
-    if (!stream || chunkRemaining < 0)
+    if (chunkRemaining < 0)
         return -1;
     if (!chunked)
-        return calendarTimedRead(stream);
+        return reader.readByte();
 
     while (chunkRemaining == 0)
     {
-        if (!stream->connected() && !stream->available())
+        if (!reader.hasMore())
         {
             chunkRemaining = -1;
             return -1;
         }
-        String sizeLine = stream->readStringUntil('\n');
+        String sizeLine;
+        int c;
+        while ((c = reader.readByte()) >= 0 && c != '\n')
+            sizeLine += (char)c;
         sizeLine.trim();
         if (sizeLine.length() == 0)
             continue; // the CRLF trailing the previous chunk's data
@@ -353,7 +389,7 @@ static int calendarNextByte(WiFiClient *stream, bool chunked, long &chunkRemaini
             return -1;
         }
     }
-    const int c = calendarTimedRead(stream);
+    const int c = reader.readByte();
     if (c < 0)
     {
         chunkRemaining = -1;
@@ -365,10 +401,11 @@ static int calendarNextByte(WiFiClient *stream, bool chunked, long &chunkRemaini
 
 // readStringUntil('\n') equivalent that transparently decodes chunked transfer-encoding via
 // calendarNextByte() above, so the line-based iCal parser below never sees chunk framing.
-static String calendarReadLine(WiFiClient *stream, bool chunked, long &chunkRemaining)
+static String calendarReadLine(CalendarByteReader &reader, bool chunked, long &chunkRemaining)
 {
     String line;
-    for (int c = calendarNextByte(stream, chunked, chunkRemaining); c >= 0; c = calendarNextByte(stream, chunked, chunkRemaining))
+    line.reserve(96); // typical iCal content line length; avoids repeated reallocation on append
+    for (int c = calendarNextByte(reader, chunked, chunkRemaining); c >= 0; c = calendarNextByte(reader, chunked, chunkRemaining))
     {
         if (c == '\n')
             break;
@@ -416,6 +453,13 @@ bool InfoProvider::updateCalendar()
     long chunkRemaining = 0;
 
     WiFiClient *stream = http.getStreamPtr();
+    if (!stream)
+    {
+        calendarDebug = F("Calendar stream unavailable");
+        http.end();
+        return false;
+    }
+    CalendarByteReader reader(stream);
     size_t responseBytes = 0;
     String eventStart;
     String eventRule;
@@ -431,10 +475,10 @@ bool InfoProvider::updateCalendar()
     const int todaySerial = calendarDaySerial(year(localTime), month(localTime), day(localTime));
 
     bool inEvent = false;
-    while (stream && chunkRemaining >= 0 && (http.connected() || stream->available()))
+    while (chunkRemaining >= 0 && reader.hasMore())
     {
         yield(); // keep WiFi/TCP stack and the watchdog fed - this loop can run for thousands of lines
-        String line = calendarReadLine(stream, chunked, chunkRemaining);
+        String line = calendarReadLine(reader, chunked, chunkRemaining);
         responseBytes += line.length() + 1;
         line.trim();
 
