@@ -340,9 +340,19 @@ private:
         }
         if (!stream->available())
             return false;
-        bufLen = stream->read(buffer, sizeof(buffer));
+        const int bytesRead = stream->read(buffer, sizeof(buffer));
+        if (bytesRead <= 0)
+        {
+            // stream->read() returns int and can be -1 on error/disconnect; bufLen is size_t,
+            // so storing a negative value here would silently underflow to a huge "available"
+            // count and readByte() would then serve out-of-bounds buffer memory forever.
+            bufLen = 0;
+            bufPos = 0;
+            return false;
+        }
+        bufLen = (size_t)bytesRead;
         bufPos = 0;
-        return bufLen > 0;
+        return true;
     }
 
     WiFiClient *stream;
@@ -365,6 +375,7 @@ static int calendarNextByte(CalendarByteReader &reader, bool chunked, long &chun
     if (!chunked)
         return reader.readByte();
 
+    uint8_t emptyLineRetries = 0;
     while (chunkRemaining == 0)
     {
         if (!reader.hasMore())
@@ -378,7 +389,19 @@ static int calendarNextByte(CalendarByteReader &reader, bool chunked, long &chun
             sizeLine += (char)c;
         sizeLine.trim();
         if (sizeLine.length() == 0)
-            continue; // the CRLF trailing the previous chunk's data
+        {
+            // A bare CRLF trailing the previous chunk's data is expected and resolves on the
+            // very next line. If the stream stalls (connected() stuck true but no more data
+            // ever arrives), each retry here costs one fill() timeout; bail out after a few
+            // rather than looping - possibly forever - on a dead connection.
+            if (++emptyLineRetries > 10)
+            {
+                chunkRemaining = -1;
+                return -1;
+            }
+            continue;
+        }
+        emptyLineRetries = 0;
         const int extensionStart = sizeLine.indexOf(';');
         if (extensionStart >= 0)
             sizeLine = sizeLine.substring(0, extensionStart);
